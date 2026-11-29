@@ -7,11 +7,13 @@ This project provides a complete pipeline to perform **Quantization-Aware Traini
 ## 1. Project Structure
 
 ```text
-qat_project/
+Quantization-Aware-Training-QAT-Transformer-Fine-tuning-for-Downstream-Tasks/
 ├── model.py         # Phi-2 configuration and QAT preparation
 ├── train.py         # Training loop with layer-wise weight logging
-├── visualize.py     # Script to visualize weight clustering (histogram evolution)
-└── run.sh           # Bash script for automated execution
+├── viz.py           # Script to visualize weight clustering (histogram evolution)
+├── exec.sh          # Bash script for automated execution
+├── requirements.txt # Python dependencies
+└── README.md        # Project documentation
 ```
 
 ---
