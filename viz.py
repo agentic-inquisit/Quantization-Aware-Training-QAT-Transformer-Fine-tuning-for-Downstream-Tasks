@@ -22,6 +22,7 @@ class VisualizationConfig:
     
     # Histogram settings
     n_bins = 200
+    group_size = 128  # must match QATConfig.group_size in model.py
     xlim_auto = True  # Auto-detect range instead of hardcoding
     xlim_manual = (-0.1, 0.1)  # Fallback if auto fails
 
@@ -45,7 +46,7 @@ def load_weight_files(weight_log_dir):
     weights_by_layer = defaultdict(list)
     
     for weight_file in sorted(weight_log_dir.glob("*.pt")):
-        # Parse filename: layer_type_epoch_step.pt
+        # Filename: <layer>_step<NNNNNN>.pt
         parts = weight_file.stem.split("_")
         
         # Extract layer type (e.g., "mlp_fc1" or "attn_q")
@@ -56,7 +57,7 @@ def load_weight_files(weight_log_dir):
         else:
             layer_type = "unknown"
         
-        weights = torch.load(weight_file, map_location='cpu').numpy()
+        weights = torch.load(weight_file, map_location='cpu').float().numpy()
         
         weights_by_layer[layer_type].append({
             'file': weight_file.name,
@@ -66,13 +67,34 @@ def load_weight_files(weight_log_dir):
     return dict(weights_by_layer)
 
 
-def compute_clustering_metrics(weights, n_bins=50):
+def int4_group_quantization_error(weights, group_size):
+    """
+    Mean absolute error of symmetric INT4 per-group quantization, matching
+    the weight grid used by Int8DynActInt4WeightQATQuantizer.
+    
+    Weights are flattened row-major from (out_features, in_features), so
+    consecutive chunks of group_size are exactly the quantizer's groups.
+    
+    Returns:
+        float, or None if the weight count is not divisible by group_size
+    """
+    if weights.size % group_size != 0:
+        return None
+    groups = weights.reshape(-1, group_size)
+    max_abs = np.abs(groups).max(axis=1, keepdims=True)
+    scale = np.maximum(max_abs / 7.5, np.finfo(np.float32).smallest_normal)
+    quantized = np.clip(np.round(groups / scale), -8, 7) * scale
+    return float(np.mean(np.abs(groups - quantized)))
+
+
+def compute_clustering_metrics(weights, n_bins, group_size):
     """
     Compute metrics that indicate weight clustering.
     
     Args:
         weights: Numpy array of weights
         n_bins: Number of bins for histogram analysis
+        group_size: INT4 quantization group size
         
     Returns:
         dict: Clustering metrics
@@ -83,7 +105,6 @@ def compute_clustering_metrics(weights, n_bins=50):
         'std': float(np.std(weights)),
         'min': float(np.min(weights)),
         'max': float(np.max(weights)),
-        'unique_values': len(np.unique(weights)),
         'total_values': len(weights),
     }
     
@@ -106,14 +127,10 @@ def compute_clustering_metrics(weights, n_bins=50):
     effective_bins = np.sum(hist > 0.01 * hist.sum())
     metrics['effective_bins'] = int(effective_bins)
     
-    # Quantization grid alignment (for INT4/INT8)
-    # Count how many weights are close to integer grid values
-    scale = np.max(np.abs(weights))
-    if scale > 0:
-        # Simulate INT8 grid (-127 to 127)
-        quantized = np.round(weights / scale * 127) / 127 * scale
-        quantization_error = np.mean(np.abs(weights - quantized))
-        metrics['int8_quantization_error'] = float(quantization_error)
+    # Alignment with the INT4 group-wise weight grid
+    int4_error = int4_group_quantization_error(weights, group_size)
+    if int4_error is not None:
+        metrics['int4_quantization_error'] = int4_error
     
     return metrics
 
@@ -159,7 +176,7 @@ def plot_weight_evolution(weights_by_layer, config: VisualizationConfig):
             file_name = weight_data['file']
             
             # Compute metrics
-            metrics = compute_clustering_metrics(weights, n_bins=config.n_bins)
+            metrics = compute_clustering_metrics(weights, config.n_bins, config.group_size)
             
             # Plot histogram
             axes[i].hist(
@@ -175,7 +192,7 @@ def plot_weight_evolution(weights_by_layer, config: VisualizationConfig):
             axes[i].set_title(
                 f"{file_name}\n"
                 f"Entropy: {metrics['entropy']:.2f}, "
-                f"Unique: {metrics['unique_values']}"
+                f"INT4 err: {metrics.get('int4_quantization_error', float('nan')):.2e}"
             )
             axes[i].set_xlabel("Weight Value")
             axes[i].set_ylabel("Frequency")
@@ -211,7 +228,9 @@ def plot_clustering_metrics_over_time(weights_by_layer, config: VisualizationCon
         # Compute metrics for each snapshot
         metrics_history = []
         for weight_data in weight_history:
-            metrics = compute_clustering_metrics(weight_data['weights'])
+            metrics = compute_clustering_metrics(
+                weight_data['weights'], config.n_bins, config.group_size
+            )
             metrics_history.append(metrics)
         
         # Plot metrics
@@ -258,15 +277,15 @@ def plot_clustering_metrics_over_time(weights_by_layer, config: VisualizationCon
         axes[1, 0].grid(True, alpha=0.3)
         
         # Quantization error
-        if 'int8_quantization_error' in metrics_history[0]:
+        if 'int4_quantization_error' in metrics_history[0]:
             axes[1, 1].plot(
                 steps,
-                [m['int8_quantization_error'] for m in metrics_history],
+                [m['int4_quantization_error'] for m in metrics_history],
                 marker='o',
                 color='red',
                 linewidth=2
             )
-            axes[1, 1].set_title("INT8 Quantization Error (Lower = Better Alignment)")
+            axes[1, 1].set_title("INT4 Group Quantization Error (Lower = Better Alignment)")
             axes[1, 1].set_xlabel("Snapshot")
             axes[1, 1].set_ylabel("Error")
             axes[1, 1].grid(True, alpha=0.3)
@@ -348,18 +367,22 @@ def generate_report(weights_by_layer, config: VisualizationConfig):
         report_lines.append("-" * 40)
         
         # Initial state
-        initial_metrics = compute_clustering_metrics(weight_history[0]['weights'])
+        initial_metrics = compute_clustering_metrics(
+            weight_history[0]['weights'], config.n_bins, config.group_size
+        )
         report_lines.append(f"Initial state ({weight_history[0]['file']}):")
         report_lines.append(f"  Entropy: {initial_metrics['entropy']:.4f}")
-        report_lines.append(f"  Unique values: {initial_metrics['unique_values']:,}")
+        report_lines.append(f"  INT4 quantization error: {initial_metrics.get('int4_quantization_error', float('nan')):.4e}")
         report_lines.append(f"  Peak concentration: {initial_metrics['peak_concentration']:.2%}")
         
         # Final state
         if len(weight_history) > 1:
-            final_metrics = compute_clustering_metrics(weight_history[-1]['weights'])
+            final_metrics = compute_clustering_metrics(
+                weight_history[-1]['weights'], config.n_bins, config.group_size
+            )
             report_lines.append(f"\nFinal state ({weight_history[-1]['file']}):")
             report_lines.append(f"  Entropy: {final_metrics['entropy']:.4f}")
-            report_lines.append(f"  Unique values: {final_metrics['unique_values']:,}")
+            report_lines.append(f"  INT4 quantization error: {final_metrics.get('int4_quantization_error', float('nan')):.4e}")
             report_lines.append(f"  Peak concentration: {final_metrics['peak_concentration']:.2%}")
             
             # Changes
@@ -369,6 +392,11 @@ def generate_report(weights_by_layer, config: VisualizationConfig):
             report_lines.append(f"  Entropy change: {entropy_change:+.1f}%")
             report_lines.append(f"  Peak concentration change: "
                               f"{(final_metrics['peak_concentration'] - initial_metrics['peak_concentration']):.2%}")
+            if 'int4_quantization_error' in initial_metrics and 'int4_quantization_error' in final_metrics:
+                init_err = initial_metrics['int4_quantization_error']
+                final_err = final_metrics['int4_quantization_error']
+                err_change = (final_err - init_err) / init_err * 100 if init_err else float('nan')
+                report_lines.append(f"  INT4 quantization error change: {err_change:+.2f}%")
     
     report_lines.append("\n" + "="*80)
     
