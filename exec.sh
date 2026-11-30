@@ -19,6 +19,7 @@ NC='\033[0m' # No Color
 PYTHON_CMD=${PYTHON_CMD:-python3}
 VENV_DIR="./venv_qat"
 USE_VENV=${USE_VENV:-true}
+TORCH_INDEX_URL=${TORCH_INDEX_URL:-}
 
 ###############################################################################
 # Helper Functions
@@ -62,13 +63,6 @@ setup_environment() {
     check_command $PYTHON_CMD
     print_success "Python found: $($PYTHON_CMD --version)"
     
-    # Check CUDA
-    if ! $PYTHON_CMD -c "import torch; assert torch.cuda.is_available()" 2>/dev/null; then
-        print_error "CUDA not available. QAT requires GPU."
-        exit 1
-    fi
-    print_success "CUDA available"
-    
     # Create virtual environment if requested
     if [ "$USE_VENV" = true ]; then
         if [ ! -d "$VENV_DIR" ]; then
@@ -81,22 +75,32 @@ setup_environment() {
             
             # Install dependencies
             print_warning "Installing dependencies (this may take a while)..."
-            pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu118
-            pip install transformers datasets torchao accelerate
-            pip install matplotlib seaborn tqdm
+            if [ -n "$TORCH_INDEX_URL" ]; then
+                pip install "torch>=2.5.0" --index-url "$TORCH_INDEX_URL"
+            fi
+            pip install -r requirements.txt
             
             print_success "Dependencies installed"
         else
             print_success "Virtual environment found"
             source $VENV_DIR/bin/activate
         fi
+        PYTHON_CMD=python
     fi
+    
+    # Check CUDA (after venv activation, so the venv's torch is used)
+    if ! $PYTHON_CMD -c "import torch; assert torch.cuda.is_available()" 2>/dev/null; then
+        print_error "CUDA not available. QAT requires GPU."
+        exit 1
+    fi
+    print_success "CUDA available"
     
     # Verify imports
     $PYTHON_CMD -c "
 import torch
 import transformers
 from torchao.quantization.qat import Int8DynActInt4WeightQATQuantizer
+import model, train, viz  
 print('All imports successful')
 " || {
         print_error "Dependency check failed. Please install required packages."
@@ -125,27 +129,19 @@ cleanup_previous_runs() {
         rm -rf ./qat_outputs/visualizations
     fi
     
+    # Remove old metrics so a stale file can't pass verification
+    if [ -f "./qat_outputs/metrics.json" ]; then
+        print_warning "Removing old metrics.json..."
+        rm -f ./qat_outputs/metrics.json
+    fi
+    
+    # Remove old converted model
+    if [ -d "./qat_outputs/final_model_converted" ]; then
+        print_warning "Removing old converted model..."
+        rm -rf ./qat_outputs/final_model_converted
+    fi
+    
     print_success "Cleanup complete"
-}
-
-###############################################################################
-# Model Testing
-###############################################################################
-
-test_model_loading() {
-    print_header "Testing Model Loading"
-    
-    $PYTHON_CMD -c "
-from model import get_phi2_qat_model
-print('Loading QAT model...')
-model, tokenizer = get_phi2_qat_model()
-print('Model loaded successfully')
-" || {
-        print_error "Model loading failed"
-        exit 1
-    }
-    
-    print_success "Model test passed"
 }
 
 ###############################################################################
@@ -220,6 +216,14 @@ verify_outputs() {
         all_good=false
     fi
     
+    # Converted model
+    if [ -f "./qat_outputs/final_model_converted/model_8da4w.pt" ]; then
+        print_success "Found converted model"
+    else
+        print_error "Missing converted model"
+        all_good=false
+    fi
+    
     # Report
     if [ -f "./qat_outputs/visualizations/clustering_report.txt" ]; then
         print_success "Found clustering report"
@@ -248,12 +252,13 @@ print_summary() {
     echo "  • Weight logs:          ./qat_outputs/weight_logs/"
     echo "  • Visualizations:       ./qat_outputs/visualizations/"
     echo "  • Clustering report:    ./qat_outputs/visualizations/clustering_report.txt"
+    echo "  • Converted model:      ./qat_outputs/final_model_converted/model_8da4w.pt"
     echo ""
     echo "Next steps:"
     echo "  1. Review the clustering report"
     echo "  2. Examine weight evolution plots"
     echo "  3. Verify training loss convergence"
-    echo "  4. Convert to deployment format using torchao.quantization.convert()"
+    echo "  4. Deploy the converted model: ./qat_outputs/final_model_converted/"
     echo ""
 }
 
@@ -270,7 +275,6 @@ main() {
     # Execute pipeline
     setup_environment
     cleanup_previous_runs
-    test_model_loading
     run_training
     run_visualization
     verify_outputs
