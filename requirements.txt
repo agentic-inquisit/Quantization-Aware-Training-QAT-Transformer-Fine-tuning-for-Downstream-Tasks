@@ -2,13 +2,13 @@
 # Install with: pip install -r requirements.txt
 
 # Core dependencies
-torch>=2.1.0
+torch>=2.5.0
 transformers>=4.36.0
 datasets>=2.14.0
 accelerate>=0.24.0
 
 # Quantization
-torchao>=0.1.0
+torchao>=0.7.0
 
 # Visualization
 matplotlib>=3.7.0
