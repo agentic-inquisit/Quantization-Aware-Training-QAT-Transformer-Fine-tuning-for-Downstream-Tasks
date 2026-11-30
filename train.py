@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 import logging
 
-from model import get_phi2_qat_model, QATConfig
+from model import get_phi2_qat_model, convert_qat_model
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -32,11 +32,12 @@ class TrainingConfig:
     
     # Logging
     log_interval = 10
-    save_interval = 500
+    save_interval = 100
     output_dir = Path("./qat_outputs")
-    
+
     # Device
-    mixed_precision = True  # Use automatic mixed precision
+    mixed_precision = True
+    autocast_dtype = torch.bfloat16
 
 
 def prepare_dataset(config: TrainingConfig, tokenizer):
@@ -58,7 +59,9 @@ def prepare_dataset(config: TrainingConfig, tokenizer):
         config.dataset_config,
         split="train"
     )
-    
+
+    dataset = dataset.filter(lambda example: len(example["text"].strip()) > 0)
+
     # Limit samples for experimentation
     if config.train_samples:
         dataset = dataset.select(range(min(config.train_samples, len(dataset))))
@@ -72,10 +75,12 @@ def prepare_dataset(config: TrainingConfig, tokenizer):
             truncation=True,
             max_length=config.max_length,
             padding="max_length",
-            return_tensors="pt",
         )
-        # For causal LM, labels are the same as input_ids
-        outputs["labels"] = outputs["input_ids"].clone()
+        # For causal LM, labels are input_ids with padding masked out of the loss
+        outputs["labels"] = [
+            [tok if mask else -100 for tok, mask in zip(ids, attn)]
+            for ids, attn in zip(outputs["input_ids"], outputs["attention_mask"])
+        ]
         return outputs
     
     # Tokenize dataset
@@ -95,63 +100,65 @@ def prepare_dataset(config: TrainingConfig, tokenizer):
     
     return dataloader
 
-def log_layer_weights(model, epoch, step, output_dir):
+def get_tracked_layers(model):
     """
-    Log weight distributions from key layers.
-    
+    Return the first-transformer-layer linears whose weights are logged.
+
     Args:
         model: The QAT model
-        epoch: Current epoch
-        step: Current step
+
+    Returns:
+        dict: {log name: linear module}
+    """
+    layer_0 = model.model.layers[0]
+    tracked = {}
+    if hasattr(layer_0.mlp, 'fc1'):
+        tracked['mlp_fc1'] = layer_0.mlp.fc1
+    if hasattr(layer_0.self_attn, 'q_proj'):
+        tracked['attn_q'] = layer_0.self_attn.q_proj
+    return tracked
+
+
+def log_layer_weights(model, step, output_dir):
+    """
+    Log weight distributions from key layers.
+
+    Files are named by zero-padded global step so they sort chronologically.
+
+    Args:
+        model: The QAT model
+        step: Current global (optimizer) step
         output_dir: Directory to save weight tensors
     """
     output_dir = Path(output_dir)
     output_dir.mkdir(exist_ok=True, parents=True)
-    
-    # Log weights from first transformer layer
-    layer_0 = model.model.layers[0]
-    
-    # Log MLP weights
-    if hasattr(layer_0.mlp, 'fc1'):
-        weights = layer_0.mlp.fc1.weight.detach().cpu().flatten()
-        torch.save(
-            weights,
-            output_dir / f"mlp_fc1_epoch{epoch}_step{step}.pt"
-        )
-    
-    # Log attention weights
-    if hasattr(layer_0.self_attn, 'q_proj'):
-        weights = layer_0.self_attn.q_proj.weight.detach().cpu().flatten()
-        torch.save(
-            weights,
-            output_dir / f"attn_q_epoch{epoch}_step{step}.pt"
-        )
+
+    for name, module in get_tracked_layers(model).items():
+        weights = module.weight.detach().float().cpu().flatten()
+        torch.save(weights, output_dir / f"{name}_step{step:06d}.pt")
 
 
 def compute_weight_statistics(model):
     """
-    Compute statistics about weight clustering.
-    
+    Compute basic statistics of the tracked weight distributions.
+
     Args:
         model: The QAT model
-        
+
     Returns:
         dict: Statistics about weight distributions
     """
     stats = {}
-    
-    layer_0 = model.model.layers[0]
-    
-    if hasattr(layer_0.mlp, 'fc1'):
-        weights = layer_0.mlp.fc1.weight.detach().cpu().flatten()
-        stats['mlp_fc1'] = {
+
+    for name, module in get_tracked_layers(model).items():
+        weights = module.weight.detach().float().cpu().flatten()
+        stats[name] = {
             'mean': weights.mean().item(),
             'std': weights.std().item(),
             'min': weights.min().item(),
             'max': weights.max().item(),
-            'unique_values': len(torch.unique(weights)),
         }
-    
+
     return stats
 
 
@@ -193,73 +200,76 @@ def train_qat_model(
         num_training_steps=total_steps,
     )
     
-    # Mixed precision scaler
-    scaler = torch.cuda.amp.GradScaler() if train_config.mixed_precision else None
-    
     # Training metrics
     metrics = {
         'losses': [],
         'weight_stats': [],
     }
-    
+
+    weight_log_dir = train_config.output_dir / "weight_logs"
+
+    def snapshot(epoch):
+        log_layer_weights(model, global_step, weight_log_dir)
+        stats = compute_weight_statistics(model)
+        stats['step'] = global_step
+        stats['epoch'] = epoch
+        metrics['weight_stats'].append(stats)
+
     logger.info("Starting QAT training...")
     logger.info(f"Total epochs: {train_config.num_epochs}")
-    logger.info(f"Steps per epoch: {len(train_dataloader)}")
+    logger.info(f"Batches per epoch: {len(train_dataloader)}")
     logger.info(f"Gradient accumulation: {train_config.gradient_accumulation_steps}")
-    
+    logger.info(f"Total optimizer steps: {total_steps}")
+
     model.train()
     global_step = 0
-    
+    last_snapshot_step = None
+
+    # Initial (pre-training) snapshot
+    snapshot(epoch=0)
+    last_snapshot_step = global_step
+
     for epoch in range(train_config.num_epochs):
-        epoch_loss = 0
+        epoch_loss = 0.0
+        accum_loss = 0.0
         progress_bar = tqdm(train_dataloader, desc=f"Epoch {epoch+1}/{train_config.num_epochs}")
-        
+
         for step, batch in enumerate(progress_bar):
             # Move batch to device
             batch = {k: v.to(model.device) for k, v in batch.items()}
-            
-            # Forward pass with mixed precision
-            if train_config.mixed_precision:
-                with torch.cuda.amp.autocast():
-                    outputs = model(**batch)
-                    loss = outputs.loss / train_config.gradient_accumulation_steps
-            else:
+
+            # Forward pass (bf16 autocast over FP32 master weights)
+            with torch.autocast(
+                device_type="cuda",
+                dtype=train_config.autocast_dtype,
+                enabled=train_config.mixed_precision,
+            ):
                 outputs = model(**batch)
-                loss = outputs.loss / train_config.gradient_accumulation_steps
-            
+
+            raw_loss = outputs.loss.item()
+            epoch_loss += raw_loss
+            accum_loss += raw_loss
+
             # Backward pass
-            if train_config.mixed_precision:
-                scaler.scale(loss).backward()
-            else:
-                loss.backward()
-            
-            epoch_loss += loss.item()
-            
+            loss = outputs.loss / train_config.gradient_accumulation_steps
+            loss.backward()
+
             # Gradient accumulation
             if (step + 1) % train_config.gradient_accumulation_steps == 0:
-                # Gradient clipping
-                if train_config.mixed_precision:
-                    scaler.unscale_(optimizer)
-                    torch.nn.utils.clip_grad_norm_(
-                        model.parameters(),
-                        train_config.max_grad_norm
-                    )
-                    scaler.step(optimizer)
-                    scaler.update()
-                else:
-                    torch.nn.utils.clip_grad_norm_(
-                        model.parameters(),
-                        train_config.max_grad_norm
-                    )
-                    optimizer.step()
-                
+                torch.nn.utils.clip_grad_norm_(
+                    model.parameters(),
+                    train_config.max_grad_norm
+                )
+                optimizer.step()
                 scheduler.step()
                 optimizer.zero_grad()
                 global_step += 1
-                
+
+                current_loss = accum_loss / train_config.gradient_accumulation_steps
+                accum_loss = 0.0
+
                 # Logging
                 if global_step % train_config.log_interval == 0:
-                    current_loss = loss.item() * train_config.gradient_accumulation_steps
                     current_lr = scheduler.get_last_lr()[0]
                     
                     metrics['losses'].append({
@@ -276,26 +286,17 @@ def train_qat_model(
                 
                 # Save weights periodically
                 if global_step % train_config.save_interval == 0:
-                    log_layer_weights(
-                        model, epoch, global_step,
-                        train_config.output_dir / "weight_logs"
-                    )
-                    
-                    # Compute and save statistics
-                    stats = compute_weight_statistics(model)
-                    stats['step'] = global_step
-                    stats['epoch'] = epoch
-                    metrics['weight_stats'].append(stats)
-        
+                    snapshot(epoch)
+                    last_snapshot_step = global_step
+
         # End of epoch logging
         avg_loss = epoch_loss / len(train_dataloader)
         logger.info(f"Epoch {epoch+1} completed. Average loss: {avg_loss:.4f}")
-        
-        # Save epoch weights
-        log_layer_weights(
-            model, epoch, "final",
-            train_config.output_dir / "weight_logs"
-        )
+
+        # Save epoch weights (skip if a periodic snapshot was just taken)
+        if last_snapshot_step != global_step:
+            snapshot(epoch)
+            last_snapshot_step = global_step
     
     # Save final metrics
     with open(train_config.output_dir / "metrics.json", "w") as f:
@@ -314,9 +315,12 @@ if __name__ == "__main__":
     # Train
     trained_model, metrics = train_qat_model(model, tokenizer)
     
-    # Save final model
-    logger.info("Saving final model...")
-    trained_model.save_pretrained(TrainingConfig.output_dir / "final_model")
-    tokenizer.save_pretrained(TrainingConfig.output_dir / "final_model")
-    
+    # Convert to INT8-activation / INT4-weight linears and save
+    converted_dir = TrainingConfig.output_dir / "final_model_converted"
+    converted_dir.mkdir(exist_ok=True, parents=True)
+    converted_model = convert_qat_model(trained_model)
+    torch.save(converted_model.state_dict(), converted_dir / "model_8da4w.pt")
+    tokenizer.save_pretrained(converted_dir)
+    logger.info(f"Saved converted model to {converted_dir}")
+
     logger.info("All done!")
