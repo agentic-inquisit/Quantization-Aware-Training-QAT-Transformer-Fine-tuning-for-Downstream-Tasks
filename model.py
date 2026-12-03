@@ -1,7 +1,6 @@
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 from torchao.quantization.qat import Int8DynActInt4WeightQATQuantizer
-from torchao.quantization import prepare_qat
 import logging
 
 logging.basicConfig(level=logging.INFO)
@@ -11,10 +10,17 @@ logger = logging.getLogger(__name__)
 class QATConfig:
     """Configuration for QAT training."""
     model_name = "microsoft/phi-2"
-    group_size = 128   
-    torch_dtype = torch.bfloat16
-    device_map = "auto"   
-    
+    group_size = 128
+    torch_dtype = torch.float32
+    device_map = "auto"
+
+
+def get_qat_quantizer(config: "QATConfig" = None):
+    """Build the torchao QAT quantizer used for both prepare and convert."""
+    if config is None:
+        config = QATConfig()
+    return Int8DynActInt4WeightQATQuantizer(groupsize=config.group_size)
+
 
 def verify_quantization_compatibility(model, group_size):
     """  
@@ -93,18 +99,34 @@ def get_phi2_qat_model(config: QATConfig = None):
         
         # QAT quantization
         logger.info("Applying QAT quantization...")
-        quantizer = Int8DynActInt4WeightQATQuantizer(
-            group_size=config.group_size
-        )
-        qat_model = prepare_qat(model, quantizer)
-        
+        quantizer = get_qat_quantizer(config)
+        qat_model = quantizer.prepare(model)
+
         logger.info("✓ QAT preparation complete")
-        
+
         return qat_model, tokenizer
-        
+
     except Exception as e:
         logger.error(f"Failed to load model: {str(e)}")
         raise
+
+
+def convert_qat_model(qat_model, config: QATConfig = None):
+    """
+    Replace the fake-quantized QAT linears with real INT8-activation /
+    INT4-weight linears for deployment.
+
+    Args:
+        qat_model: Model returned by get_phi2_qat_model() after training
+        config: QATConfig used to prepare the model (must match group_size)
+
+    Returns:
+        The converted model (modified in place)
+    """
+    logger.info("Converting QAT model to quantized linears...")
+    converted = get_qat_quantizer(config).convert(qat_model)
+    logger.info("✓ Conversion complete")
+    return converted
 
 
 def count_qat_modules(model):
